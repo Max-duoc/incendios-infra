@@ -35,7 +35,7 @@ aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --
 export REGISTRY=$REGISTRY AWS_REGION=$AWS_REGION QUEUE_URL='$(stack_output QueueUrl)'
 export EDGE_PRIVATE_IP=$(stack_output EdgePrivateIp) MANAGER_PRIVATE_IP=$(stack_output ManagerPrivateIp)
 
-deploy() { docker stack deploy --with-registry-auth --detach=true -c stack.yml incendios >/dev/null; }
+deploy() { docker stack deploy --with-registry-auth -c stack.yml incendios >/dev/null; }
 wait_ready() {
   for i in \$(seq 60); do
     pend=\$(docker stack services incendios --format '{{.Replicas}}' | awk '{split(\$1,a,\"/\"); if (a[1]!=a[2]) n++} END {print n+0}')
