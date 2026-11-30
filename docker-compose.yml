@@ -1,0 +1,111 @@
+# Entorno LOCAL. En la nube se usa stack.yml con Swarm, SQS real y Docker secrets.
+# Requiere .env (lo crea scripts/local-up.sh) y los demas repos clonados junto a este.
+name: incendios-local
+
+x-java: &java
+  restart: on-failure
+  mem_limit: 512m
+  networks: [backend]
+  depends_on:
+    postgres: { condition: service_healthy }
+    elasticmq: { condition: service_started }
+    eureka-server: { condition: service_healthy }
+
+x-env: &env
+  DB_USER: incendios
+  DB_PASSWORD: ${DB_PASSWORD:?ejecuta scripts/local-up.sh}
+  JWT_SECRET: ${JWT_SECRET:?ejecuta scripts/local-up.sh}
+  EUREKA_URL: http://eureka-server:8761/eureka/
+  AWS_REGION: us-east-1
+  # Credenciales ficticias: solo las usa el emulador local de SQS.
+  AWS_ACCESS_KEY_ID: local
+  AWS_SECRET_ACCESS_KEY: local
+  SQS_ENDPOINT: http://elasticmq:9324
+  SQS_QUEUE_URL: http://elasticmq:9324/000000000000/incendios-reportes
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: incendios
+      POSTGRES_DB: usuarios_db
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U incendios -d usuarios_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    mem_limit: 256m
+    networks: [backend]
+
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.11
+    volumes: ["./local/elasticmq.conf:/opt/elasticmq.conf:ro"]
+    mem_limit: 128m
+    networks: [backend]
+
+  eureka-server:
+    image: incendios/eureka-server:local
+    build: ../edge/eureka-server
+    mem_limit: 384m
+    ports: ["127.0.0.1:8761:8761"]
+    networks: [backend]
+
+  api-gateway:
+    image: incendios/api-gateway:local
+    build: ../edge/api-gateway
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      EUREKA_URL: http://eureka-server:8761/eureka/
+      ORIGIN_SECRET: ""
+    mem_limit: 384m
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on:
+      eureka-server: { condition: service_healthy }
+    networks: [backend]
+
+  ms-usuarios:
+    <<: *java
+    image: incendios/ms-usuarios:local
+    build: ../ms-usuarios
+    environment:
+      <<: *env
+      SERVER_PORT: "8083"
+      PUBLIC_HOST: ms-usuarios
+      DB_URL: jdbc:postgresql://postgres:5432/usuarios_db
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      OPERADOR_PASSWORD: ${OPERADOR_PASSWORD}
+    ports: ["127.0.0.1:8083:8083"]
+
+  ms-reportes:
+    <<: *java
+    image: incendios/ms-reportes:local
+    build: ../ms-reportes
+    environment:
+      <<: *env
+      SERVER_PORT: "8081"
+      PUBLIC_HOST: ms-reportes
+      DB_URL: jdbc:postgresql://postgres:5432/reportes_db
+    ports: ["127.0.0.1:8081:8081"]
+
+  ms-monitoreo:
+    <<: *java
+    image: incendios/ms-monitoreo:local
+    build: ../ms-monitoreo
+    environment:
+      <<: *env
+      SERVER_PORT: "8082"
+      PUBLIC_HOST: ms-monitoreo
+      DB_URL: jdbc:postgresql://postgres:5432/monitoreo_db
+      REPORTES_URL: http://ms-reportes:8081
+      USUARIOS_URL: http://ms-usuarios:8083
+    ports: ["127.0.0.1:8082:8082"]
+
+networks:
+  backend: {}
+
+volumes:
+  pgdata: {}

@@ -1,0 +1,343 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: EP3 JVY0101 - Incendios forestales (compatible con AWS Academy Learner Lab)
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+  LabRoleArn:
+    Type: String
+  InstanceProfileName:
+    Type: String
+    Default: LabInstanceProfile
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+  OriginSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+  AdminCidr:
+    Type: String
+    Default: 127.0.0.1/32
+    Description: IP/32 autorizada a ver el panel de Eureka
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------- Cola (IE11, IE14) ----------
+  ReportesDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: incendios-reportes-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+  ReportesQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: incendios-reportes
+      VisibilityTimeout: 30
+      ReceiveMessageWaitTimeSeconds: 10
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ReportesDLQ.Arn
+        maxReceiveCount: 3
+
+  # ---------- Imagenes ----------
+  EcrUsuarios:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: incendios/ms-usuarios
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+  EcrReportes:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: incendios/ms-reportes
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+  EcrMonitoreo:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: incendios/ms-monitoreo
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+  EcrEureka:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: incendios/eureka-server
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+  EcrGateway:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: incendios/api-gateway
+      EmptyOnDelete: true
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+  # ---------- Red ----------
+  EdgeSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Gateway y Eureka
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        # Abierto porque AWS API Gateway no tiene IP fija; el gateway exige X-Origin-Verify.
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+          Description: Gateway protegido con cabecera secreta
+        - IpProtocol: tcp
+          FromPort: 8761
+          ToPort: 8761
+          CidrIp: !Ref AdminCidr
+          Description: Panel Eureka
+  SwarmSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Nodos Docker Swarm
+      VpcId: !Ref VpcId
+  EurekaFromSwarm:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt EdgeSG.GroupId
+      IpProtocol: tcp
+      FromPort: 8761
+      ToPort: 8761
+      SourceSecurityGroupId: !GetAtt SwarmSG.GroupId
+  ServicesFromEdge:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSG.GroupId
+      IpProtocol: tcp
+      FromPort: 8081
+      ToPort: 8083
+      SourceSecurityGroupId: !GetAtt EdgeSG.GroupId
+  SwarmManagement:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSG.GroupId
+      IpProtocol: tcp
+      FromPort: 2377
+      ToPort: 2377
+      SourceSecurityGroupId: !GetAtt SwarmSG.GroupId
+  SwarmGossipTcp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSG.GroupId
+      IpProtocol: tcp
+      FromPort: 7946
+      ToPort: 7946
+      SourceSecurityGroupId: !GetAtt SwarmSG.GroupId
+  SwarmGossipUdp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSG.GroupId
+      IpProtocol: udp
+      FromPort: 7946
+      ToPort: 7946
+      SourceSecurityGroupId: !GetAtt SwarmSG.GroupId
+  SwarmOverlay:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt SwarmSG.GroupId
+      IpProtocol: udp
+      FromPort: 4789
+      ToPort: 4789
+      SourceSecurityGroupId: !GetAtt SwarmSG.GroupId
+
+  # ---------- EC2 ----------
+  EdgeInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t3.small
+      IamInstanceProfile: !Ref InstanceProfileName
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref SubnetId
+          AssociatePublicIpAddress: true
+          GroupSet:
+            - !GetAtt EdgeSG.GroupId
+      Tags:
+        - Key: Name
+          Value: incendios-edge
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /opt/incendios
+          touch /opt/incendios/.ready
+  EdgeIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref EdgeInstance
+  ManagerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t3.medium
+      IamInstanceProfile: !Ref InstanceProfileName
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref SubnetId
+          AssociatePublicIpAddress: true
+          GroupSet:
+            - !GetAtt SwarmSG.GroupId
+      Tags:
+        - Key: Name
+          Value: incendios-swarm-manager
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /opt/incendios
+          touch /opt/incendios/.ready
+  WorkerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t3.medium
+      IamInstanceProfile: !Ref InstanceProfileName
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 16
+            VolumeType: gp3
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref SubnetId
+          AssociatePublicIpAddress: true
+          GroupSet:
+            - !GetAtt SwarmSG.GroupId
+      Tags:
+        - Key: Name
+          Value: incendios-swarm-worker
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /opt/incendios
+          touch /opt/incendios/.ready
+
+  # ---------- Lambda Authorizer (IE10, IE13) ----------
+  AuthorizerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: incendios-jwt-authorizer
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !Ref LabRoleArn
+      Timeout: 5
+      MemorySize: 128
+      Environment:
+        Variables:
+          JWT_SECRET: !Ref JwtSecret
+      Code:
+        # Codigo inicial: rechaza todo hasta que el pipeline de la Lambda publique el real.
+        ZipFile: "exports.handler = async () => ({ isAuthorized: false });"
+  AuthorizerPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AuthorizerFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/authorizers/*"
+
+  # ---------- AWS API Gateway (IE12) ----------
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: incendios-api
+      ProtocolType: HTTP
+  HttpAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: jwt-lambda
+      AuthorizerType: REQUEST
+      AuthorizerPayloadFormatVersion: "2.0"
+      EnableSimpleResponses: true
+      AuthorizerResultTtlInSeconds: 0
+      IdentitySource:
+        - "$request.header.Authorization"
+      AuthorizerUri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${AuthorizerFunction.Arn}/invocations"
+  BackendIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: HTTP_PROXY
+      IntegrationMethod: ANY
+      IntegrationUri: !Sub "http://${EdgeIp.PublicIp}:8080"
+      PayloadFormatVersion: "1.0"
+      TimeoutInMillis: 15000
+      RequestParameters:
+        "overwrite:path": "$request.path"
+        "overwrite:header.X-Origin-Verify": !Ref OriginSecret
+  LoginRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /api/auth/{proxy+}"
+      AuthorizationType: NONE
+      Target: !Sub "integrations/${BackendIntegration}"
+  ProtectedRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "ANY /api/{proxy+}"
+      AuthorizationType: CUSTOM
+      AuthorizerId: !Ref HttpAuthorizer
+      Target: !Sub "integrations/${BackendIntegration}"
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: "$default"
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  QueueUrl:
+    Value: !Ref ReportesQueue
+  DlqUrl:
+    Value: !Ref ReportesDLQ
+  EdgeInstanceId:
+    Value: !Ref EdgeInstance
+  EdgePublicIp:
+    Value: !GetAtt EdgeIp.PublicIp
+  EdgePrivateIp:
+    Value: !GetAtt EdgeInstance.PrivateIp
+  ManagerInstanceId:
+    Value: !Ref ManagerInstance
+  ManagerPrivateIp:
+    Value: !GetAtt ManagerInstance.PrivateIp
+  WorkerInstanceId:
+    Value: !Ref WorkerInstance
+  AuthorizerName:
+    Value: !Ref AuthorizerFunction

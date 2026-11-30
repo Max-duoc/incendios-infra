@@ -1,0 +1,103 @@
+# Docker Compose para Docker Swarm. Lo despliega scripts/deploy-stack.sh en el nodo manager.
+x-java: &java
+  networks: [backend]
+  deploy:
+    replicas: ${REPLICAS:-2}
+    resources:
+      limits: { memory: 640M }
+      reservations: { memory: 384M }
+    restart_policy: { condition: any, delay: 10s }
+    # start-first levanta la version nueva antes de bajar la anterior; si falla, hace rollback.
+    update_config: { parallelism: 1, delay: 5s, order: start-first, failure_action: rollback, monitor: 60s }
+    rollback_config: { parallelism: 1, order: start-first }
+
+x-env: &env
+  # Spring lee cada Docker secret como una propiedad (DB_PASSWORD, JWT_SECRET...).
+  SPRING_CONFIG_IMPORT: "configtree:/run/secrets/"
+  DB_USER: incendios
+  EUREKA_URL: http://${EDGE_PRIVATE_IP}:8761/eureka/
+  PUBLIC_HOST: ${MANAGER_PRIVATE_IP}
+  AWS_REGION: ${AWS_REGION}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: incendios
+      POSTGRES_DB: usuarios_db
+      POSTGRES_PASSWORD_FILE: /run/secrets/DB_PASSWORD
+    secrets:
+      - { source: db_password, target: DB_PASSWORD }
+    configs:
+      - { source: init_db, target: /docker-entrypoint-initdb.d/init.sql }
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U incendios -d usuarios_db"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    deploy:
+      replicas: 1
+      # El volumen es local: la BD debe quedarse siempre en el manager.
+      placement: { constraints: ["node.role == manager"] }
+      update_config: { order: stop-first }
+      resources:
+        limits: { memory: 512M }
+
+  ms-usuarios:
+    <<: *java
+    image: ${REGISTRY}/incendios/ms-usuarios:${TAG:-latest}
+    environment:
+      <<: *env
+      SERVER_PORT: "8083"
+      DB_URL: jdbc:postgresql://postgres:5432/usuarios_db
+    secrets:
+      - { source: db_password, target: DB_PASSWORD }
+      - { source: jwt_secret, target: JWT_SECRET }
+      - { source: admin_password, target: ADMIN_PASSWORD }
+      - { source: operador_password, target: OPERADOR_PASSWORD }
+    ports: ["8083:8083"]
+
+  ms-reportes:
+    <<: *java
+    image: ${REGISTRY}/incendios/ms-reportes:${TAG:-latest}
+    environment:
+      <<: *env
+      SERVER_PORT: "8081"
+      DB_URL: jdbc:postgresql://postgres:5432/reportes_db
+      SQS_QUEUE_URL: ${QUEUE_URL}
+    secrets: &svcsecrets
+      - { source: db_password, target: DB_PASSWORD }
+      - { source: jwt_secret, target: JWT_SECRET }
+    ports: ["8081:8081"]
+
+  ms-monitoreo:
+    <<: *java
+    image: ${REGISTRY}/incendios/ms-monitoreo:${TAG:-latest}
+    environment:
+      <<: *env
+      SERVER_PORT: "8082"
+      DB_URL: jdbc:postgresql://postgres:5432/monitoreo_db
+      SQS_QUEUE_URL: ${QUEUE_URL}
+      REPORTES_URL: http://ms-reportes:8081
+      USUARIOS_URL: http://ms-usuarios:8083
+    secrets: *svcsecrets
+    ports: ["8082:8082"]
+
+networks:
+  backend:
+    driver: overlay
+
+volumes:
+  pgdata:
+
+configs:
+  init_db:
+    file: ./init-db.sql
+
+secrets:
+  db_password: { external: true, name: incendios_db_password }
+  jwt_secret: { external: true, name: incendios_jwt_secret }
+  admin_password: { external: true, name: incendios_admin_password }
+  operador_password: { external: true, name: incendios_operador_password }

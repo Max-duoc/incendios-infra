@@ -1,0 +1,64 @@
+name: Infraestructura y Docker Swarm
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infraestructura
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  validar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar scripts
+        run: |
+          for f in scripts/*.sh; do bash -n "$f"; done
+          shellcheck -S error scripts/*.sh
+      - name: Validar Compose local y stack de Swarm
+        env:
+          DB_PASSWORD: ci
+          JWT_SECRET: ci
+          ADMIN_PASSWORD: ci
+          OPERADOR_PASSWORD: ci
+          REGISTRY: ci
+          EDGE_PRIVATE_IP: 10.0.0.1
+          MANAGER_PRIVATE_IP: 10.0.0.2
+          QUEUE_URL: ci
+        run: |
+          docker compose config -q
+          docker stack config -c stack.yml > /dev/null
+
+  desplegar:
+    needs: validar
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Validar plantilla de CloudFormation
+        run: aws cloudformation validate-template --template-body file://cloudformation.yml > /dev/null
+      - name: Crear o actualizar secretos, SQS, ECR, EC2, Lambda y API Gateway
+        env:
+          ADMIN_CIDR: ${{ vars.ADMIN_CIDR || '127.0.0.1/32' }}
+        run: ./scripts/provision.sh
+      - name: Iniciar Docker Swarm (manager y worker)
+        run: ./scripts/init-swarm.sh
+      - name: Desplegar la base de datos y los microservicios
+        run: ./scripts/deploy-stack.sh
